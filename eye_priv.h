@@ -53,6 +53,7 @@ struct Eye {
     int blink_on, blink_again;
     double blink_start, next_blink, blink; /* blink: 0 open .. 1 shut */
     double squint, drowse, alert, pupil, open;
+    double drawn[4]; /* yaw, pitch, open, pupil as last drawn; NaN before the first frame */
 };
 
 const Theme *theme_find(const char *name);

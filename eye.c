@@ -19,6 +19,7 @@
 #define WAKE_RATE 4.0     /* 1/s */
 #define PUPIL_REST 0.40   /* pupil radius as a fraction of the iris */
 #define SURPRISE_SPEED 2600.0 /* cursor speed that widens the eye, px/s */
+#define DIRTY_PX 0.5      /* smaller changes of the picture wait for the next frame */
 
 static double rnd(Eye *e)
 {
@@ -110,6 +111,7 @@ Eye *eye_new(int cols, int rows, int cell_w, int cell_h, const EyeConfig *cfg)
     eye_build_backdrop(e);
     e->drowse = 1.0; /* the eye opens when it starts */
     e->pupil = PUPIL_REST;
+    for (int i = 0; i < 4; i++) e->drawn[i] = NAN;
     return e;
 }
 
@@ -333,6 +335,15 @@ static void start(Eye *e, double now, double cx, double cy, int has)
     e->pitch = soft_clamp(e->pitch, PITCH_MAX);
     e->look_yaw = e->yaw;
     e->look_pitch = e->pitch;
+}
+
+int eye_dirty(const Eye *e)
+{
+    double iris = e->R * sin(IRIS_ANGLE);
+    double moved = fmax(fmax(fabs(e->yaw - e->drawn[0]), fabs(e->pitch - e->drawn[1])) * e->R,
+                        fmax(fabs(e->open - e->drawn[2]) * e->Bu,
+                             fabs(e->pupil - e->drawn[3]) * iris));
+    return !(moved < DIRTY_PX); /* NaN, before the first frame, counts as moved */
 }
 
 double eye_tick(Eye *e, double now, double cx, double cy, int has_cursor)

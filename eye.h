@@ -31,6 +31,10 @@ void eye_free(Eye *eye);
 double eye_tick(Eye *eye, double now, double cx, double cy, int has_cursor);
 
 /* Fill grid[rows * cols] (row-major) with the current picture. */
-void eye_draw(const Eye *eye, EyeCell *grid);
+/* Nonzero when the picture has moved by half a pixel or more since the last eye_draw:
+ * the slow tails of a motion are drawn only when they become visible. */
+int eye_dirty(const Eye *eye);
+
+void eye_draw(Eye *eye, EyeCell *grid);
 
 #endif
