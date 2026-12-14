@@ -2,6 +2,7 @@
 #include "hypr_ipc.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,37 +45,49 @@ static int request(const char *req, char *buf, size_t cap)
     int fd = connect_to(".socket.sock", 0);
     if (fd < 0) return -1;
     size_t len = 0, rlen = strlen(req);
-    if (send(fd, req, rlen, MSG_NOSIGNAL) == (ssize_t)rlen) { /* no SIGPIPE if Hyprland hangs up */
-        ssize_t n;
-        while (len < cap - 1 && (n = read(fd, buf + len, cap - 1 - len)) > 0) len += (size_t)n;
+    int ok = send(fd, req, rlen, MSG_NOSIGNAL) == (ssize_t)rlen; /* no SIGPIPE if Hyprland hangs up */
+    while (ok && len < cap - 1) { /* a full buffer keeps what fits */
+        ssize_t n = read(fd, buf + len, cap - 1 - len);
+        if (n > 0) len += (size_t)n;
+        else if (n == 0) break;          /* the whole reply */
+        else if (errno != EINTR) ok = 0; /* timeout or error: the reply may be cut short */
     }
     close(fd);
     buf[len] = 0;
-    return len ? (int)len : -1;
+    return ok && len ? (int)len : -1;
 }
 
 int hypr_cursor_pos(double *x, double *y)
 {
     char buf[64];
     if (request("cursorpos", buf, sizeof buf) < 0) return -1;
-    return sscanf(buf, "%lf , %lf", x, y) == 2 ? 0 : -1;
+    if (sscanf(buf, "%lf , %lf", x, y) != 2) return -1;
+    return isfinite(*x) && isfinite(*y) ? 0 : -1; /* sscanf takes "nan" too */
 }
 
 int hypr_active_fullscreen(int *fullscreen)
 {
-    char buf[2048];
+    char buf[8192]; /* hasfullscreen comes before the (unbounded) window title */
     if (request("j/activeworkspace", buf, sizeof buf) < 0) return -1;
     const char *key = strstr(buf, "\"hasfullscreen\"");
     if (!key) return -1;
     const char *colon = strchr(key, ':');
     if (!colon) return -1;
     colon++;
-    while (*colon == ' ') colon++;
+    while (*colon && strchr(" \t\r\n", *colon)) colon++;
     *fullscreen = strncmp(colon, "true", 4) == 0;
     return 0;
 }
 
-int hypr_events_open(void) { return connect_to(".socket2.sock", SOCK_NONBLOCK); }
+/* The start of an event line split across reads; it belongs to the open connection. */
+static char partial[256];
+static size_t plen = 0;
+
+int hypr_events_open(void)
+{
+    plen = 0;
+    return connect_to(".socket2.sock", SOCK_NONBLOCK);
+}
 
 static int relevant(const char *line)
 {
@@ -90,14 +103,13 @@ static int relevant(const char *line)
 
 int hypr_events_drain(int fd)
 {
-    static char partial[256]; /* the start of a line split across reads */
-    static size_t plen = 0;
     char buf[4096];
     int hit = 0;
     for (;;) {
         ssize_t n = read(fd, buf, sizeof buf);
         if (n == 0) return -1;
-        if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? hit : -1;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? hit : -1;
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] != '\n') {
                 if (plen < sizeof partial - 1) partial[plen++] = buf[i];

@@ -27,6 +27,10 @@
 #define POLL_ASLEEP 0.25
 #define POLL_RETRY 1.0    /* Hyprland unreachable */
 #define WS_SETTLE 0.05    /* s to let a burst of Hyprland events pass before asking */
+#define EVENTS_RETRY 5.0  /* s between attempts to reach Hyprland's event socket */
+#define REOPEN_DELAY 0.5  /* s to let a returning monitor settle before a new surface */
+#define MAX_SIDE 16384    /* larger surfaces are refused: 4 * 16384^2 still fits wl_shm's int32 */
+#define MAX_OUTPUTS 16
 
 typedef struct {
     struct wl_buffer *wl;
@@ -38,6 +42,7 @@ typedef struct {
 
 typedef struct {
     struct wl_display *display;
+    struct wl_registry *registry;
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     struct zwlr_layer_shell_v1 *layer_shell;
@@ -54,6 +59,9 @@ typedef struct {
     Buffer buf[2];
 
     int configured, closed, failed, throttled;
+    uint32_t outputs[MAX_OUTPUTS]; /* registry names of the monitors */
+    int n_outputs;
+    double reopen_at;              /* when a closed surface may be made again */
     int events_fd, hidden;   /* Hyprland event socket; a fullscreen window covers us */
     double ws_check_at;      /* when to ask Hyprland whether we are covered */
     double frame_sent, last_render, next_tick, next_poll, last_move;
@@ -114,10 +122,16 @@ static int buffer_create(App *a, Buffer *b)
         return -1;
     }
     struct wl_shm_pool *pool = wl_shm_create_pool(a->shm, fd, (int32_t)b->size);
-    b->wl = wl_shm_pool_create_buffer(pool, 0, a->lay.width, a->lay.height, stride,
-                                      WL_SHM_FORMAT_XRGB8888);
-    wl_shm_pool_destroy(pool);
+    if (pool) {
+        b->wl = wl_shm_pool_create_buffer(pool, 0, a->lay.width, a->lay.height, stride,
+                                          WL_SHM_FORMAT_XRGB8888);
+        wl_shm_pool_destroy(pool);
+    }
     close(fd);
+    if (!b->wl) {
+        fprintf(stderr, "ascii-eye: cannot create a wl_buffer\n");
+        return -1;
+    }
     wl_buffer_add_listener(b->wl, &buffer_listener, b);
     return 0;
 }
@@ -159,7 +173,17 @@ static void set_opaque(App *a)
 static int resize(App *a, int w, int h)
 {
     drop_size(a);
+    if (a->frame_cb) { /* the old size's frame: show the new size at once instead */
+        wl_callback_destroy(a->frame_cb);
+        a->frame_cb = NULL;
+    }
+    a->throttled = 0;
     a->lay = layout_make(w, h, font_cell_w(a->font), font_cell_h(a->font));
+    if (!a->lay.cols || !a->lay.rows) {
+        fprintf(stderr, "ascii-eye: a %dx%d surface is smaller than one %dx%d character cell\n", w,
+                h, a->lay.cell_w, a->lay.cell_h);
+        return -1;
+    }
     size_t n = (size_t)a->lay.cols * a->lay.rows;
     a->eye = eye_new(a->lay.cols, a->lay.rows, a->lay.cell_w, a->lay.cell_h, &a->cfg);
     a->grid = calloc(n, sizeof *a->grid);
@@ -180,8 +204,10 @@ static void on_configure(void *data, struct zwlr_layer_surface_v1 *l, uint32_t s
 {
     App *a = data;
     zwlr_layer_surface_v1_ack_configure(l, serial);
-    if (w == 0 || h == 0) {
-        fprintf(stderr, "ascii-eye: compositor gave a %ux%u surface\n", w, h);
+    if (w == 0 || h == 0) return; /* "choose yourself": keep the size we have */
+    if (w > MAX_SIDE || h > MAX_SIDE) {
+        fprintf(stderr, "ascii-eye: a %ux%u surface is too large (at most %d per side)\n", w, h,
+                MAX_SIDE);
         a->failed = 1;
         return;
     }
@@ -190,10 +216,14 @@ static void on_configure(void *data, struct zwlr_layer_surface_v1 *l, uint32_t s
     a->configured = 1;
 }
 
+/* The monitor went away (switched off or unplugged): the loop drops the surface and
+ * makes a new one once a monitor is there again. */
 static void on_closed(void *data, struct zwlr_layer_surface_v1 *l)
 {
+    App *a = data;
     (void)l;
-    ((App *)data)->closed = 1;
+    a->closed = 1;
+    a->reopen_at = fmax(a->reopen_at, now_s() + REOPEN_DELAY);
 }
 
 static const struct zwlr_layer_surface_v1_listener layer_listener = {
@@ -212,11 +242,21 @@ static void on_global(void *data, struct wl_registry *reg, uint32_t name, const 
     else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0)
         a->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface,
                                           version < 4 ? version : 4);
+    else if (strcmp(iface, wl_output_interface.name) == 0 && a->n_outputs < MAX_OUTPUTS) {
+        a->outputs[a->n_outputs++] = name; /* only counted: the compositor picks the output */
+        a->reopen_at = now_s() + REOPEN_DELAY;
+    }
 }
 
 static void on_global_remove(void *data, struct wl_registry *reg, uint32_t name)
 {
-    (void)data, (void)reg, (void)name;
+    App *a = data;
+    (void)reg;
+    for (int i = 0; i < a->n_outputs; i++) {
+        if (a->outputs[i] != name) continue;
+        a->outputs[i] = a->outputs[--a->n_outputs];
+        return;
+    }
 }
 
 static const struct wl_registry_listener registry_listener = {
@@ -242,6 +282,27 @@ static int create_surface(App *a)
     wl_region_destroy(empty);
     wl_surface_commit(a->surface);
     return wl_display_roundtrip(a->display) < 0 ? -1 : 0;
+}
+
+static void drop_surface(App *a)
+{
+    if (a->frame_cb) wl_callback_destroy(a->frame_cb);
+    a->frame_cb = NULL;
+    drop_size(a);
+    if (a->layer) zwlr_layer_surface_v1_destroy(a->layer);
+    if (a->surface) wl_surface_destroy(a->surface);
+    a->layer = NULL;
+    a->surface = NULL;
+    a->configured = a->throttled = 0;
+}
+
+/* After `closed`: wait for a monitor, then start over with a fresh surface (and eye). */
+static int revive(App *a, double now)
+{
+    if (a->surface) drop_surface(a);
+    if (a->n_outputs == 0 || now < a->reopen_at) return 0;
+    a->closed = 0;
+    return create_surface(a);
 }
 
 /* ---- frames ------------------------------------------------------------- */
@@ -357,13 +418,16 @@ static void check_hidden(App *a, double now)
 
 static int can_render(const App *a, double now)
 {
-    if (a->hidden || !a->configured || !a->eye || a->frame_cb || !buffer_available(a)) return 0;
-    return !a->throttled || now - a->last_render >= 1.0 / HIDDEN_FPS;
+    if (a->closed || !a->configured || !a->eye || a->frame_cb || !buffer_available(a)) return 0;
+    if (a->hidden && a->shown_valid) return 0; /* covered, but a new surface still gets its first frame */
+    return !a->throttled || now >= a->last_render + 1.0 / HIDDEN_FPS; /* as in next_deadline */
 }
 
 static double next_deadline(const App *a)
 {
-    if (a->hidden) return a->ws_check_at; /* nothing to do until the desktop shows again */
+    if (a->closed) return a->n_outputs ? a->reopen_at : INFINITY; /* a new monitor wakes us */
+    if (a->hidden && (a->shown_valid || !a->eye)) /* nothing to do until the desktop shows again */
+        return a->ws_check_at;
     double d = fmin(a->next_poll, a->ws_check_at);
     if (!a->configured || !a->eye) return d; /* no size yet: nothing to draw on */
     if (a->frame_cb) return fmin(d, a->frame_sent + HIDDEN_AFTER);
@@ -373,28 +437,41 @@ static double next_deadline(const App *a)
     return fmin(d, tick);
 }
 
+static void set_hidden(App *a, int hidden, double now)
+{
+    if (a->hidden && !hidden) { /* back in view: catch up at once */
+        a->next_poll = now;
+        a->next_tick = now;
+    }
+    a->hidden = hidden;
+}
+
 /* Hyprland said something about workspaces or windows: ask again once the burst is over. */
 static void read_hypr_events(App *a, short revents)
 {
+    double now = now_s();
     int r = (revents & POLLIN) ? hypr_events_drain(a->events_fd) : -1;
-    if (r > 0) a->ws_check_at = fmin(a->ws_check_at, now_s() + WS_SETTLE);
+    if (r > 0) a->ws_check_at = fmin(a->ws_check_at, now + WS_SETTLE);
     if (r >= 0) return;
-    close(a->events_fd); /* Hyprland went away: stop pausing on its behalf */
+    close(a->events_fd); /* Hyprland went away: stop pausing on its behalf, try again later */
     a->events_fd = -1;
-    a->hidden = 0;
+    set_hidden(a, 0, now);
+    a->ws_check_at = now + EVENTS_RETRY;
 }
 
 static void check_covered(App *a, double now)
 {
     if (now < a->ws_check_at) return;
     a->ws_check_at = INFINITY;
+    if (a->events_fd < 0) a->events_fd = hypr_events_open();
+    if (a->events_fd < 0) { /* without events we would never learn that we are uncovered */
+        set_hidden(a, 0, now);
+        a->ws_check_at = now + EVENTS_RETRY;
+        return;
+    }
     int fullscreen = 0;
     if (hypr_active_fullscreen(&fullscreen) < 0) fullscreen = 0;
-    if (a->hidden && !fullscreen) { /* back in view: catch up at once */
-        a->next_poll = now;
-        a->next_tick = now;
-    }
-    a->hidden = fullscreen;
+    set_hidden(a, fullscreen, now);
 }
 
 /* NULL means wait without a deadline. */
@@ -433,10 +510,12 @@ static int wait_events(App *a, double timeout)
 
 static int loop(App *a)
 {
-    while (!quit_flag && !a->closed && !a->failed) {
+    while (!quit_flag && !a->failed) {
         double now = now_s();
+        if (a->closed && revive(a, now) < 0) return -1;
+        if (a->failed) break; /* set by a configure inside revive's roundtrip */
         check_covered(a, now);
-        if (!a->hidden && now >= a->next_poll) poll_cursor(a, now);
+        if (!a->hidden && !a->closed && now >= a->next_poll) poll_cursor(a, now);
         check_hidden(a, now);
         if ((a->cursor_dirty || now >= a->next_tick) && can_render(a, now)) render(a, now);
         if (wait_events(a, next_deadline(a) - now_s()) < 0) {
@@ -456,10 +535,9 @@ static int connect_wayland(App *a)
         fprintf(stderr, "ascii-eye: cannot connect to the Wayland display\n");
         return -1;
     }
-    struct wl_registry *reg = wl_display_get_registry(a->display);
-    wl_registry_add_listener(reg, &registry_listener, a);
+    a->registry = wl_display_get_registry(a->display); /* kept: monitors come and go */
+    wl_registry_add_listener(a->registry, &registry_listener, a);
     if (wl_display_roundtrip(a->display) < 0) return -1;
-    wl_registry_destroy(reg);
     if (!a->compositor || !a->shm || !a->layer_shell) {
         fprintf(stderr, "ascii-eye: the compositor lacks wl_compositor v4, wl_shm or wlr-layer-shell\n");
         return -1;
@@ -469,11 +547,8 @@ static int connect_wayland(App *a)
 
 static void teardown(App *a)
 {
-    drop_size(a);
+    drop_surface(a);
     if (a->events_fd >= 0) close(a->events_fd);
-    if (a->frame_cb) wl_callback_destroy(a->frame_cb);
-    if (a->layer) zwlr_layer_surface_v1_destroy(a->layer);
-    if (a->surface) wl_surface_destroy(a->surface);
     if (a->layer_shell) { /* the destroy request exists only since v3 */
         if (zwlr_layer_shell_v1_get_version(a->layer_shell) >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
             zwlr_layer_shell_v1_destroy(a->layer_shell);
@@ -482,6 +557,7 @@ static void teardown(App *a)
     }
     if (a->shm) wl_shm_destroy(a->shm);
     if (a->compositor) wl_compositor_destroy(a->compositor);
+    if (a->registry) wl_registry_destroy(a->registry);
     if (a->display) wl_display_disconnect(a->display);
 }
 
@@ -501,7 +577,11 @@ int app_run(Font *font, const EyeConfig *cfg)
     sigdelset(&a.run_mask, SIGINT);
     sigdelset(&a.run_mask, SIGTERM);
     int rc = -1;
-    if (connect_wayland(&a) == 0 && create_surface(&a) == 0) rc = loop(&a);
+    if (connect_wayland(&a) == 0) {
+        a.closed = 1; /* the loop makes the surface, as soon as there is a monitor */
+        a.reopen_at = 0; /* the monitors listed at startup need no settling time */
+        rc = loop(&a);
+    }
     teardown(&a);
     return rc;
 }
