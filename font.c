@@ -24,7 +24,9 @@ struct Font {
     uint8_t ramp[256]; /* coverage boost: thin strokes stay readable on dark bg */
 };
 
-static char *find_font_file(const char *family)
+/* The file of the font fontconfig picks for `family`; with need_mono, NULL unless that
+ * font is monospaced (fontconfig returns some font for any name, a missing one too). */
+static char *find_font_file(const char *family, int need_mono)
 {
     if (!FcInit()) return NULL;
     FcPattern *pat = FcNameParse((const FcChar8 *)family);
@@ -35,8 +37,13 @@ static char *find_font_file(const char *family)
         FcResult res;
         FcPattern *match = FcFontMatch(NULL, pat, &res);
         FcChar8 *file = NULL;
-        if (match && FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch)
-            path = strdup((const char *)file);
+        int spacing = -1;
+        if (match) FcPatternGetInteger(match, FC_SPACING, 0, &spacing);
+        int mono = spacing == FC_MONO || spacing == FC_DUAL || spacing == FC_CHARCELL;
+        if (match && FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch) {
+            if (mono || !need_mono) path = strdup((const char *)file);
+            else fprintf(stderr, "ascii-eye: \"%s\" is not a monospace font, using monospace\n", family);
+        }
         if (match) FcPatternDestroy(match);
         FcPatternDestroy(pat);
     }
@@ -46,8 +53,8 @@ static char *find_font_file(const char *family)
 
 static int load_face(Font *f, const char *family, int px)
 {
-    char *path = find_font_file(family);
-    if (!path) path = find_font_file("monospace");
+    char *path = find_font_file(family, 1);
+    if (!path) path = find_font_file("monospace", 0);
     if (!path) {
         fprintf(stderr, "ascii-eye: no font found for \"%s\"\n", family);
         return -1;
@@ -113,23 +120,42 @@ void font_close(Font *f)
 int font_cell_w(const Font *f) { return f->cell_w; }
 int font_cell_h(const Font *f) { return f->cell_h; }
 
+/* The few non-ASCII line glyphs the eye uses, for fonts that lack them. */
+static uint32_t stand_in(FT_Face face, uint32_t cp)
+{
+    if (cp < 128 || FT_Get_Char_Index(face, cp)) return cp;
+    switch (cp) {
+    case 0x203E: /* overline */
+    case 0x2014: /* em dash */
+        return '-';
+    default:
+        return '?';
+    }
+}
+
 static Glyph *rasterize(Font *f, uint32_t cp)
 {
     Glyph *g = calloc(1, sizeof *g);
     if (!g) return NULL;
+    cp = stand_in(f->face, cp);
     if (FT_Load_Char(f->face, cp, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)) return g; /* blank */
     FT_GlyphSlot slot = f->face->glyph;
     FT_Bitmap *bm = &slot->bitmap;
-    if (bm->pixel_mode != FT_PIXEL_MODE_GRAY || !bm->width || !bm->rows) return g;
+    int mono = bm->pixel_mode == FT_PIXEL_MODE_MONO; /* bitmap fonts: one bit per pixel */
+    if ((bm->pixel_mode != FT_PIXEL_MODE_GRAY && !mono) || !bm->width || !bm->rows) return g;
     g->alpha = malloc((size_t)bm->width * bm->rows);
     if (!g->alpha) return g;
     g->w = (int)bm->width;
     g->h = (int)bm->rows;
     g->left = slot->bitmap_left;
     g->top = slot->bitmap_top;
-    for (int y = 0; y < g->h; y++)
-        for (int x = 0; x < g->w; x++)
-            g->alpha[y * g->w + x] = f->ramp[bm->buffer[y * bm->pitch + x]];
+    for (int y = 0; y < g->h; y++) {
+        const uint8_t *row = bm->buffer + y * bm->pitch;
+        for (int x = 0; x < g->w; x++) {
+            uint8_t v = mono ? (uint8_t)(((row[x >> 3] >> (7 - (x & 7))) & 1) * 255) : row[x];
+            g->alpha[y * g->w + x] = f->ramp[v];
+        }
+    }
     return g;
 }
 

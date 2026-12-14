@@ -38,6 +38,11 @@ static void simulate(Eye *e, const Layout *l, const DumpOptions *o)
 int dump_ppm(Font *f, const EyeConfig *cfg, const DumpOptions *o)
 {
     Layout l = layout_make(o->width, o->height, font_cell_w(f), font_cell_h(f));
+    if (!l.cols || !l.rows) {
+        fprintf(stderr, "ascii-eye: a %dx%d image is smaller than one %dx%d character cell\n",
+                o->width, o->height, l.cell_w, l.cell_h);
+        return -1;
+    }
     Eye *e = eye_new(l.cols, l.rows, l.cell_w, l.cell_h, cfg);
     EyeCell *grid = calloc((size_t)l.cols * l.rows, sizeof *grid);
     EyeCell *painted = calloc((size_t)l.cols * l.rows, sizeof *painted);

@@ -42,6 +42,13 @@ static const Theme THEMES[] = {
     },
 };
 
+int eye_theme_known(const char *name)
+{
+    for (size_t i = 0; i < sizeof THEMES / sizeof THEMES[0]; i++)
+        if (name && strcmp(THEMES[i].name, name) == 0) return 1;
+    return 0;
+}
+
 const Theme *theme_find(const char *name)
 {
     if (name && *name) {

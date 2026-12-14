@@ -348,6 +348,7 @@ int eye_dirty(const Eye *e)
 
 double eye_tick(Eye *e, double now, double cx, double cy, int has_cursor)
 {
+    if (!isfinite(cx) || !isfinite(cy)) has_cursor = 0; /* a NaN would stick in the springs */
     if (!e->started) start(e, now, cx, cy, has_cursor);
     double dt = now - e->now;
     if (dt < 0) dt = 0;

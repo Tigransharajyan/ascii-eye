@@ -10,6 +10,7 @@ typedef struct {
     int width, height;
     double time;          /* simulated seconds before the snapshot */
     double cx, cy;        /* cursor, surface pixels */
+    int has_cursor;       /* 0: the cursor sits at the center */
     double from_x, from_y; /* cursor before the last `move_ago` seconds */
     double move_ago;      /* 0: the cursor sat at (cx, cy) all the time */
 } DumpOptions;

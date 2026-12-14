@@ -1,5 +1,7 @@
 /* main.c — ascii-eye: a living ASCII eye wallpaper for Hyprland. */
+#include <errno.h>
 #include <getopt.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,33 +35,84 @@ static void usage(FILE *out)
           out);
 }
 
-static int parse_pair(const char *s, char sep, double *a, double *b)
+#define MAX_DUMP_SIDE 16384
+#define MAX_SECONDS 3600.0 /* --dump-time, --dump-ago */
+#define FAR 1e6            /* cursor coordinates beyond this are nonsense */
+
+/* The whole string must be a finite number within [lo, hi]: "14px", "nan", "1e999" fail. */
+static int parse_double(const char *s, double lo, double hi, double *out)
 {
-    char fmt[16];
-    snprintf(fmt, sizeof fmt, "%%lf%c%%lf", sep);
-    return sscanf(s, fmt, a, b) == 2 ? 0 : -1;
+    char *end;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (end == s || *end || errno == ERANGE || !isfinite(v) || v < lo || v > hi) return -1;
+    *out = v;
+    return 0;
+}
+
+static int parse_int(const char *s, int lo, int hi, int *out)
+{
+    double v;
+    if (parse_double(s, lo, hi, &v) < 0 || v != floor(v)) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+/* "A<sep>B", each part a number within [lo, hi]. */
+static int parse_pair(const char *s, char sep, double lo, double hi, double *a, double *b)
+{
+    const char *mid = strchr(s, sep);
+    char first[64];
+    if (!mid || (size_t)(mid - s) >= sizeof first) return -1;
+    memcpy(first, s, (size_t)(mid - s));
+    first[mid - s] = 0;
+    return parse_double(first, lo, hi, a) == 0 && parse_double(mid + 1, lo, hi, b) == 0 ? 0 : -1;
+}
+
+static int parse_seed(const char *s, uint64_t *out)
+{
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (end == s || *end || errno == ERANGE || strchr(s, '-')) return -1;
+    *out = v;
+    return 0;
+}
+
+static int parse_size(const char *s, int *w, int *h)
+{
+    double dw, dh;
+    if (parse_pair(s, 'x', 64, MAX_DUMP_SIDE, &dw, &dh) < 0 || dw != floor(dw) || dh != floor(dh))
+        return -1;
+    *w = (int)dw;
+    *h = (int)dh;
+    return 0;
 }
 
 static int parse_option(Options *o, int c, const char *arg)
 {
-    double w, h;
+    DumpOptions *d = &o->dump;
     switch (c) {
-    case 't': o->eye.theme = arg; return 0;
-    case 'f': o->font = arg; return 0;
-    case 'z': o->font_size = atoi(arg); return o->font_size >= 6 && o->font_size <= 96 ? 0 : -1;
-    case 's': o->eye.sleep_after = atof(arg); return 0;
-    case 'r': o->eye.seed = strtoull(arg, NULL, 0); return 0;
-    case 'd': o->dump.path = arg; return 0;
-    case 'S':
-        if (parse_pair(arg, 'x', &w, &h) < 0 || w < 64 || h < 64) return -1;
-        o->dump.width = (int)w, o->dump.height = (int)h;
-        return 0;
-    case 'T': o->dump.time = atof(arg); return o->dump.time >= 0 ? 0 : -1;
-    case 'C': return parse_pair(arg, ',', &o->dump.cx, &o->dump.cy);
-    case 'F': return parse_pair(arg, ',', &o->dump.from_x, &o->dump.from_y);
-    case 'A': o->dump.move_ago = atof(arg); return 0;
+    case 't': o->eye.theme = arg; return eye_theme_known(arg) ? 0 : -1;
+    case 'f': o->font = arg; return *arg ? 0 : -1;
+    case 'z': return parse_int(arg, 6, 96, &o->font_size);
+    case 's': return parse_double(arg, 0, 86400, &o->eye.sleep_after);
+    case 'r': return parse_seed(arg, &o->eye.seed);
+    case 'd': d->path = arg; return 0;
+    case 'S': return parse_size(arg, &d->width, &d->height);
+    case 'T': return parse_double(arg, 0, MAX_SECONDS, &d->time);
+    case 'C': d->has_cursor = 1; return parse_pair(arg, ',', -FAR, FAR, &d->cx, &d->cy);
+    case 'F': return parse_pair(arg, ',', -FAR, FAR, &d->from_x, &d->from_y);
+    case 'A': return parse_double(arg, 0, MAX_SECONDS, &d->move_ago);
     }
     return -1;
+}
+
+static const char *option_name(const struct option *longs, int c)
+{
+    for (; longs->name; longs++)
+        if (longs->val == c) return longs->name;
+    return "?";
 }
 
 static int parse_args(Options *o, int argc, char **argv)
@@ -80,7 +133,8 @@ static int parse_args(Options *o, int argc, char **argv)
             exit(0);
         }
         if (c == '?' || parse_option(o, c, optarg) < 0) {
-            if (c != '?') fprintf(stderr, "ascii-eye: bad value for an option: %s\n", optarg);
+            if (c != '?')
+                fprintf(stderr, "ascii-eye: bad value for --%s: %s\n", option_name(longs, c), optarg);
             usage(stderr);
             return -1;
         }
@@ -94,14 +148,14 @@ int main(int argc, char **argv)
         .font = "JetBrains Mono",
         .font_size = 14,
         .eye = {.sleep_after = 90, .seed = (uint64_t)time(NULL) * 2654435761u},
-        .dump = {.width = 1920, .height = 1080, .time = 3.0, .cx = -1, .cy = -1},
+        .dump = {.width = 1920, .height = 1080, .time = 3.0},
     };
     if (parse_args(&o, argc, argv) < 0) return 2;
     Font *font = font_open(o.font, o.font_size);
     if (!font) return 1;
     int rc;
     if (o.dump.path) {
-        if (o.dump.cx < 0) o.dump.cx = o.dump.width / 2.0, o.dump.cy = o.dump.height / 2.0;
+        if (!o.dump.has_cursor) o.dump.cx = o.dump.width / 2.0, o.dump.cy = o.dump.height / 2.0;
         rc = dump_ppm(font, &o.eye, &o.dump);
     } else {
         rc = app_run(font, &o.eye);

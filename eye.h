@@ -18,6 +18,9 @@ typedef struct {
 
 typedef struct Eye Eye;
 
+/* Nonzero if `name` is one of the themes (amber, matrix, ice, crimson). */
+int eye_theme_known(const char *name);
+
 /* Grid of cols x rows cells, each cell_w x cell_h pixels. Returns NULL on OOM. */
 Eye *eye_new(int cols, int rows, int cell_w, int cell_h, const EyeConfig *cfg);
 void eye_free(Eye *eye);
