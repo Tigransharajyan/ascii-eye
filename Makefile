@@ -38,10 +38,13 @@ build:
 	mkdir -p build
 
 install: ascii-eye
-	install -Dm755 ascii-eye $(PREFIX)/bin/ascii-eye
+	install -Dm755 ascii-eye $(DESTDIR)$(PREFIX)/bin/ascii-eye
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/ascii-eye
 
 clean:
 	rm -rf build ascii-eye
 
-.PHONY: install clean
+.PHONY: install uninstall clean
 -include $(OBJ:.o=.d)
