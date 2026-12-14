@@ -145,7 +145,9 @@ is_theme() {
 
 theme_color() {
     local i
-    for i in "${!THEMES[@]}"; do [[ ${THEMES[i]} == "$1" ]] && printf '%s' "${THEME_COLORS[i]}"; done
+    for i in "${!THEMES[@]}"; do
+        if [[ ${THEMES[i]} == "$1" ]]; then printf '%s' "${THEME_COLORS[i]}"; fi
+    done
 }
 
 parse_args() {
@@ -509,7 +511,7 @@ start_now() {
 summary() {
     local line file version
     line=$(printf '%.0s─' {1..56})
-    version=$(pacman -Q "$PKG" 2>/dev/null | cut -d' ' -f2)
+    version=$(pacman -Q "$PKG" 2>/dev/null | cut -d' ' -f2 || true)
     printf '\n  %s%s%s\n' "$GRAY" "$line" "$RST"
     printf '  %s%sГотово!%s ascii-eye установлен\n\n' "$BOLD" "$GREEN" "$RST"
     row "Версия" "${version:-?}"
