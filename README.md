@@ -44,6 +44,28 @@
 
 ## Установка на Arch Linux и CachyOS
 
+### Быстрая установка одной командой
+
+Arch Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tigransharajyan/ascii-eye/main/install/arch.sh | bash
+```
+
+CachyOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tigransharajyan/ascii-eye/main/install/cachyos.sh | bash
+```
+
+Установщик ставит `base-devel` и `git`, собирает пакет `ascii-eye-git` через `makepkg` и прописывает глаз в автозапуск Hyprland (`hyprland.lua` или `hyprland.conf`), предварительно сделав резервную копию. Если в автозапуске стоят другие обои (swaybg, hyprpaper, swww…), он предложит их закомментировать, а затем сразу запустит глаз. Без вопросов и с выбранной темой:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tigransharajyan/ascii-eye/main/install/arch.sh | bash -s -- --theme crimson --yes
+```
+
+Все флаги показывает `bash -s -- --help`. Чтобы обновить программу или сменить тему, запусти установщик ещё раз. Ниже описана ручная установка.
+
 > [!NOTE]
 > Инструкция подходит для любого дистрибутива на основе Arch: **CachyOS**, EndeavourOS и других. Команды одинаково работают в bash и в fish, которая стоит по умолчанию в CachyOS.
 >
@@ -143,6 +165,8 @@ magick eye.ppm eye.png
 Остальные флаги снимка (`--dump-size`, `--dump-time`, `--dump-from`, `--dump-ago`) описаны в `ascii-eye --help`.
 
 ## Обновление и удаление
+
+Если ставил установщиком, просто запусти его ещё раз: он пересоберёт пакет и обновит строку автозапуска.
 
 **Пакет** (способ 1). makepkg сам скачает свежую версию с GitHub:
 
