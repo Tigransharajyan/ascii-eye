@@ -1,2 +1,9 @@
 build/
-ascii-eye
+/ascii-eye
+*.ppm
+
+# makepkg
+/src/
+/pkg/
+/ascii-eye-git/
+*.pkg.tar.*
