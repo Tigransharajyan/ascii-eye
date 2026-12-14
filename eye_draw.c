@@ -80,6 +80,7 @@ static double lookup(const float *tab, double s)
     if (s <= -1 || s >= 1) return 0;
     double p = (s + 1) * 0.5 * SHAPE_N;
     int i = (int)p;
+    if (i >= SHAPE_N) return 0; /* s just below 1 can round up to the last entry */
     return tab[i] + (tab[i + 1] - tab[i]) * (p - i);
 }
 
@@ -453,8 +454,12 @@ void eye_build_backdrop(Eye *e)
 
 /* ---- entry -------------------------------------------------------------- */
 
-void eye_draw(const Eye *e, EyeCell *grid)
+void eye_draw(Eye *e, EyeCell *grid)
 {
+    e->drawn[0] = e->yaw;
+    e->drawn[1] = e->pitch;
+    e->drawn[2] = e->open;
+    e->drawn[3] = e->pupil;
     memcpy(grid, e->backdrop, (size_t)e->cols * e->rows * sizeof *grid);
     compute_lids(e);
     Frame f = frame_setup(e);

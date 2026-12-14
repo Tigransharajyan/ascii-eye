@@ -44,7 +44,7 @@ static int request(const char *req, char *buf, size_t cap)
     int fd = connect_to(".socket.sock", 0);
     if (fd < 0) return -1;
     size_t len = 0, rlen = strlen(req);
-    if (write(fd, req, rlen) == (ssize_t)rlen) {
+    if (send(fd, req, rlen, MSG_NOSIGNAL) == (ssize_t)rlen) { /* no SIGPIPE if Hyprland hangs up */
         ssize_t n;
         while (len < cap - 1 && (n = read(fd, buf + len, cap - 1 - len)) > 0) len += (size_t)n;
     }

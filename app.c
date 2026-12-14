@@ -59,6 +59,7 @@ typedef struct {
     double frame_sent, last_render, next_tick, next_poll, last_move;
     double cx, cy;
     int has_cursor, cursor_dirty;
+    sigset_t run_mask;       /* SIGINT/SIGTERM are let in only while waiting in ppoll */
 } App;
 
 static volatile sig_atomic_t quit_flag = 0;
@@ -126,7 +127,10 @@ static Buffer *free_buffer(App *a)
 {
     for (int i = 0; i < 2; i++)
         if (a->buf[i].wl && !a->buf[i].busy) return &a->buf[i];
-    if (!a->buf[1].wl && buffer_create(a, &a->buf[1]) == 0) return &a->buf[1];
+    if (a->buf[1].wl) return NULL; /* both held: wait for a release */
+    if (buffer_create(a, &a->buf[1]) == 0) return &a->buf[1];
+    buffer_destroy(&a->buf[1]);
+    a->failed = 1; /* out of memory: better to exit than to spin */
     return NULL;
 }
 
@@ -294,10 +298,13 @@ static void render(App *a, double now)
     if (!b) return; /* wait for a release */
     double wait = eye_tick(a->eye, now, a->cx - a->lay.off_x, a->cy - a->lay.off_y, a->has_cursor);
     a->cursor_dirty = 0;
-    eye_draw(a->eye, a->grid);
-    paint_buffer(a, b);
     a->last_render = now;
-    if (!damage(a)) { /* nothing visible changed: keep the pace without a frame callback */
+    int changed = eye_dirty(a->eye);
+    if (changed) {
+        eye_draw(a->eye, a->grid);
+        paint_buffer(a, b);
+    }
+    if (!changed || !damage(a)) { /* nothing visible changed: keep the pace without a frame callback */
         a->next_tick = now + fmax(wait, 1.0 / 60);
         return;
     }
@@ -358,6 +365,7 @@ static double next_deadline(const App *a)
 {
     if (a->hidden) return a->ws_check_at; /* nothing to do until the desktop shows again */
     double d = fmin(a->next_poll, a->ws_check_at);
+    if (!a->configured || !a->eye) return d; /* no size yet: nothing to draw on */
     if (a->frame_cb) return fmin(d, a->frame_sent + HIDDEN_AFTER);
     if (!buffer_available(a)) return d;
     double tick = a->cursor_dirty ? 0 : a->next_tick;
@@ -389,11 +397,14 @@ static void check_covered(App *a, double now)
     a->hidden = fullscreen;
 }
 
-static int poll_ms(double timeout)
+/* NULL means wait without a deadline. */
+static const struct timespec *poll_timeout(double timeout, struct timespec *ts)
 {
-    if (isinf(timeout)) return -1;
-    if (timeout <= 0) return 0;
-    return (int)ceil(fmin(timeout, 3600.0) * 1000);
+    if (isinf(timeout)) return NULL;
+    timeout = fmin(fmax(timeout, 0), 3600.0);
+    ts->tv_sec = (time_t)timeout;
+    ts->tv_nsec = (long)((timeout - (double)ts->tv_sec) * 1e9);
+    return ts;
 }
 
 static int wait_events(App *a, double timeout)
@@ -407,7 +418,8 @@ static int wait_events(App *a, double timeout)
     }
     struct pollfd p[2] = {{.fd = wl_display_get_fd(d), .events = POLLIN},
                           {.fd = a->events_fd, .events = POLLIN}};
-    int n = poll(p, a->events_fd >= 0 ? 2 : 1, poll_ms(timeout));
+    struct timespec ts;
+    int n = ppoll(p, a->events_fd >= 0 ? 2 : 1, poll_timeout(timeout, &ts), &a->run_mask);
     if (n > 0 && (p[0].revents & POLLIN)) {
         if (wl_display_read_events(d) < 0) return -1;
     } else {
@@ -462,7 +474,12 @@ static void teardown(App *a)
     if (a->frame_cb) wl_callback_destroy(a->frame_cb);
     if (a->layer) zwlr_layer_surface_v1_destroy(a->layer);
     if (a->surface) wl_surface_destroy(a->surface);
-    if (a->layer_shell) zwlr_layer_shell_v1_destroy(a->layer_shell);
+    if (a->layer_shell) { /* the destroy request exists only since v3 */
+        if (zwlr_layer_shell_v1_get_version(a->layer_shell) >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
+            zwlr_layer_shell_v1_destroy(a->layer_shell);
+        else
+            wl_proxy_destroy((struct wl_proxy *)a->layer_shell);
+    }
     if (a->shm) wl_shm_destroy(a->shm);
     if (a->compositor) wl_compositor_destroy(a->compositor);
     if (a->display) wl_display_disconnect(a->display);
@@ -474,6 +491,15 @@ int app_run(Font *font, const EyeConfig *cfg)
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    /* Block the quit signals everywhere but inside ppoll, so one can never slip in
+     * between the loop's check and an endless wait. */
+    sigset_t quit;
+    sigemptyset(&quit);
+    sigaddset(&quit, SIGINT);
+    sigaddset(&quit, SIGTERM);
+    sigprocmask(SIG_BLOCK, &quit, &a.run_mask);
+    sigdelset(&a.run_mask, SIGINT);
+    sigdelset(&a.run_mask, SIGTERM);
     int rc = -1;
     if (connect_wayland(&a) == 0 && create_surface(&a) == 0) rc = loop(&a);
     teardown(&a);
