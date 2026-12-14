@@ -2,7 +2,7 @@
 
 A living ASCII eye wallpaper for Hyprland. It follows the cursor smoothly, blinks,
 glances around when the cursor stays still, and dozes off after a while. Moving the
-cursor wakes it.
+cursor wakes it. Switch the monitor off or unplug it, and the eye comes back with it.
 
 ![preview](preview.png)
 
@@ -45,3 +45,6 @@ exec-once = ~/.local/bin/ascii-eye
 --sleep SECONDS     doze off after this much cursor stillness, 0 = never (default 90)
 --dump FILE.ppm     render one frame without Wayland (see --help)
 ```
+
+Bad values (`--font-size abc`, `--theme pink`, `--sleep nan`) are refused with a message
+naming the option. A font that is not monospaced is replaced by the system's monospace font.

@@ -1,7 +1,7 @@
 /* eye_draw.c — turns the eye state into a grid of colored characters.
  * The eyeball is a sphere; the iris is a disc on it, so it foreshortens as the
- * eye turns. Each cell is supersampled and mapped onto a density ramp; lids,
- * lashes and the crease are drawn on top as line art. */
+ * eye turns. Each cell is supersampled and mapped onto a density ramp; the lids,
+ * the crease and the line under the eye are drawn on top as line art. */
 #include <math.h>
 #include <string.h>
 
@@ -9,7 +9,9 @@
 
 #define TAU 6.283185307179586
 
-static const char RAMP[] = " .:-=+*#%@";
+/* Ordered by measured ink coverage (JetBrains Mono), without the horizontal
+ * - and = that turned smooth gradients into stripes. */
+static const char RAMP[] = " .:;=+*#%@";
 #define RAMP_N ((int)sizeof RAMP - 1)
 
 enum { K_OUT, K_SCLERA, K_IRIS, K_PUPIL, K_GLINT, K_COUNT };
@@ -18,6 +20,7 @@ typedef struct {
     double x, y, z;
 } V3;
 
+#define GLOW 0.13 /* strength of the iris color on the background around the iris */
 #define CORNEA_RIDE 0.55   /* cornea center distance from the eyeball center, in R */
 #define CORNEA_RADIUS 0.48 /* in R */
 
@@ -25,7 +28,7 @@ typedef struct {
     V3 g, e1, e2; /* gaze, and the tangent basis of the iris */
     V3 light;
     V3 glint[2]; /* x, y: center on screen relative to the eye center; z: radius */
-    double cos_iris, cos_cornea, cos_plain;
+    double cos_iris, cos_cornea, cos_plain, cos_glow_in, cos_glow_out;
     double ix, iy; /* iris center on screen, relative to the eye center */
 } Frame;
 
@@ -53,17 +56,19 @@ static double sq(double x) { return x * x; }
 
 /* ---- lids --------------------------------------------------------------- */
 
-/* Lid profiles over s = x / A in [-1, 1]; tabulated once, pow() is costly per frame. */
+/* Lid profiles over s = x / A in [-1, 1]; tabulated once, pow() is costly per frame.
+ * Full in the middle; the exponent reaches 1 at the ends, so the corners come to a point
+ * instead of a vertical edge. */
 static double profile_up(double s)
 {
-    double q = 1 - s * s;
-    return q <= 0 ? 0 : pow(q, 0.62) * (1 - 0.12 * s);
+    double q = 1 - s * s, s4 = s * s * s * s;
+    return q <= 0 ? 0 : pow(q, 0.62 + 0.38 * s4) * (1 - 0.12 * s);
 }
 
 static double profile_low(double s)
 {
-    double q = 1 - s * s;
-    return q <= 0 ? 0 : pow(q, 0.85) * (1 + 0.16 * s);
+    double q = 1 - s * s, s4 = s * s * s * s;
+    return q <= 0 ? 0 : pow(q, 0.85 + 0.15 * s4) * (1 + 0.16 * s);
 }
 
 void eye_build_shapes(Eye *e)
@@ -156,6 +161,8 @@ static Frame frame_setup(const Eye *e)
     f.cos_iris = cos(IRIS_ANGLE);
     f.cos_cornea = cos(IRIS_ANGLE * 1.2);
     f.cos_plain = cos(IRIS_ANGLE * 1.2 + 0.05); /* margin: half a cell diagonal */
+    f.cos_glow_in = cos(IRIS_ANGLE * 0.95);
+    f.cos_glow_out = cos(IRIS_ANGLE * 1.25);
     f.ix = e->R * f.g.x;
     f.iy = e->R * f.g.y;
     /* The cornea is a smaller sphere riding on the eyeball: its reflections move
@@ -289,13 +296,16 @@ static uint32_t cell_char(const Eye *e, const Frame *f, const int *counts, doubl
 {
     const int N = SUB_X * SUB_Y;
     if (counts[K_PUPIL] * 2 > N && !counts[K_GLINT]) return ' ';
-    if (counts[K_IRIS] == N && fib > 0.60 && L > 0.30) { /* radial fibers */
-        double dx = (c + 0.5) * e->cell_w - e->ex - f->ix;
-        double dy = (r + 0.5) * e->cell_h - e->ey - f->iy;
-        return stroke_char(dx, dy);
-    }
+    double dx = (c + 0.5) * e->cell_w - e->ex - f->ix;
+    double dy = (r + 0.5) * e->cell_h - e->ey - f->iy;
+    if (counts[K_IRIS] == N && fib > 0.60 && L > 0.30) return stroke_char(dx, dy); /* radial fibers */
     /* static per-cell noise: breaks flat bands without flickering */
     double dither = (eye_hash((uint32_t)c, (uint32_t)r, 0x5eed) & 255) / 256.0 - 0.5;
+    if (counts[K_SCLERA] == N) { /* a quiet stipple, so the iris stands out */
+        double v = L + 0.06 * dither;
+        return v > 0.30 ? ';' : v > 0.20 ? ':' : v > 0.10 ? '.' : ' ';
+    }
+
     int i = (int)(L * (RAMP_N - 1) + 0.5 + 0.8 * dither);
     return (uint32_t)RAMP[i < 0 ? 0 : (i >= RAMP_N ? RAMP_N - 1 : i)];
 }
@@ -325,6 +335,16 @@ static int plain_sclera(const Eye *e, const Frame *f, int r, int c, Sample *s)
     shade_sclera(e, f, n, s);
     s->L *= lid_shadow(e, y, e->lid_up[k], e->lid_low[k]);
     return 1;
+}
+
+/* 1 under the iris, fading out across the limbus; follows the iris as it foreshortens. */
+static double iris_glow(const Eye *e, const Frame *f, int r, int c)
+{
+    double u = ((c + 0.5) * e->cell_w - e->ex) / e->R, v = ((r + 0.5) * e->cell_h - e->ey) / e->R;
+    double r2 = u * u + v * v;
+    if (r2 >= 1) return 0;
+    double cg = u * f->g.x + v * f->g.y + sqrt(1 - r2) * f->g.z;
+    return smoothstep(f->cos_glow_out, f->cos_glow_in, cg);
 }
 
 static void shade_cell(const Eye *e, const Frame *f, int r, int c, EyeCell *cell)
@@ -358,11 +378,14 @@ static void shade_cell(const Eye *e, const Frame *f, int r, int c, EyeCell *cell
     if (!inside) return;
     double L = clamp01(sum_l / N);
     Rgb col = {sum.r / inside, sum.g / inside, sum.b / inside};
-    if (inside * 2 >= N) cell->bg = e->theme->bg_eye;
-    if (counts[K_IRIS]) /* a faint colored glow under the iris */
-        cell->bg = rgb_pack(rgb_mix(rgb_unpack(cell->bg), col, 0.13 * counts[K_IRIS] / N), 1);
     cell->fg = rgb_pack(col, 0.30 + 0.85 * L);
     cell->ch = cell_char(e, f, counts, L, sum_fib / N, r, c);
+    if (inside * 2 < N) return; /* mostly behind a lid: keep the backdrop's background */
+    cell->bg = e->theme->bg_eye;
+    double glow = GLOW * iris_glow(e, f, r, c) * (1 - (double)counts[K_PUPIL] / N);
+    if (glow > 0.004) /* a soft halo of iris color, none inside the pupil */
+        cell->bg = rgb_pack(rgb_mix(rgb_unpack(cell->bg),
+                                    counts[K_IRIS] * 2 >= N ? col : e->theme->iris_out, glow), 1);
 }
 
 /* ---- line art ----------------------------------------------------------- */
@@ -375,9 +398,42 @@ static void put(const Eye *e, EyeCell *grid, int r, int c, uint32_t ch, uint32_t
     cell->fg = fg;
 }
 
+/* Full-width strokes at three heights within a cell, as fractions of its height. */
+static const struct {
+    uint32_t ch;
+    double y;
+} STROKES[] = {{0x203E, 0.19}, {0x2014, 0.58}, {'_', 0.86}};
+
+/* Which side of a line holds the eye's opening; a stroke would hide what it covers there. */
+enum { OPEN_NONE, OPEN_ABOVE, OPEN_BELOW };
+#define HIDE_COST 0.2 /* rows of position error worth trading for one cell of hidden eye */
+
+/* Places a near-flat line at y (in rows): the stroke closest to y, preferring a cell
+ * that shows nothing of the eye. */
+static void put_flat(const Eye *e, EyeCell *grid, int c, double y, int open, uint32_t fg)
+{
+    int best_r = 0;
+    uint32_t best_ch = '_';
+    double best = INFINITY;
+    for (int r = (int)floor(y) - 1; r <= (int)floor(y) + 1; r++) {
+        double hidden = open == OPEN_BELOW ? clamp01(r + 1 - y)
+                        : open == OPEN_ABOVE ? clamp01(y - r)
+                                             : 0;
+        for (int i = 0; i < 3; i++) {
+            double cost = fabs(r + STROKES[i].y - y) + HIDE_COST * hidden;
+            if (cost < best) {
+                best = cost;
+                best_r = r;
+                best_ch = STROKES[i].ch;
+            }
+        }
+    }
+    put(e, grid, best_r, c, best_ch, fg);
+}
+
 /* One character per column along y = fn(x), for |x| < smax * A. */
 static void draw_curve(const Eye *e, EyeCell *grid, double (*fn)(const Eye *, double),
-                       double smax, Rgb col, double k)
+                       double smax, int open, Rgb col, double k)
 {
     int c0 = (int)floor((e->ex - e->A * smax) / e->cell_w);
     int c1 = (int)ceil((e->ex + e->A * smax) / e->cell_w);
@@ -391,10 +447,7 @@ static void draw_curve(const Eye *e, EyeCell *grid, double (*fn)(const Eye *, do
         double yr = (e->ey + fn(e, xl + e->cell_w)) / e->cell_h;
         double slope = yr - yl;
         if (fabs(slope) < 0.6) {
-            int r = (int)floor(ym);
-            double frac = ym - r;
-            if (frac < 0.28) put(e, grid, r - 1, c, '_', fg);
-            else put(e, grid, r, c, frac < 0.72 ? '-' : '_', fg);
+            put_flat(e, grid, c, ym, open, fg);
             continue;
         }
         uint32_t ch = fabs(slope) > 3.0 ? '|' : (slope < 0 ? '/' : '\\');
@@ -406,10 +459,10 @@ static void draw_curve(const Eye *e, EyeCell *grid, double (*fn)(const Eye *, do
 static void draw_line_art(const Eye *e, EyeCell *grid)
 {
     const Theme *th = e->theme;
-    draw_curve(e, grid, under_eye, 0.55, th->crease, 0.45);
-    draw_curve(e, grid, lower_lid, 1.0, th->lid, 0.75);
-    draw_curve(e, grid, crease, 0.62, th->crease, 0.75);
-    draw_curve(e, grid, upper_lid, 1.0, th->lid, 1.15);
+    draw_curve(e, grid, under_eye, 0.55, OPEN_NONE, th->crease, 0.45);
+    draw_curve(e, grid, lower_lid, 1.0, OPEN_ABOVE, th->lid, 0.75);
+    draw_curve(e, grid, crease, 0.62, OPEN_NONE, th->crease, 0.75);
+    draw_curve(e, grid, upper_lid, 1.0, OPEN_BELOW, th->lid, 1.15);
 }
 
 /* ---- backdrop ----------------------------------------------------------- */
