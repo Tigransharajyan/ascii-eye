@@ -1,6 +1,7 @@
 /* dump.c — headless rendering of one frame into a PPM, to look at the picture. */
 #include "dump.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -25,12 +26,19 @@ static int write_ppm(const char *path, const uint32_t *px, int w, int h)
     return 0;
 }
 
+#define SHAKE_HZ 2.5    /* back and forth per second */
+#define SHAKE_REACH 0.4 /* of the image width, each way from the center */
+
 static void simulate(Eye *e, const Layout *l, const DumpOptions *o)
 {
     for (double t = 0; t <= o->time + 1e-9; t += 1.0 / 60) {
         int moved = o->move_ago > 0 && t >= o->time - o->move_ago;
         double x = moved ? o->cx : o->from_x, y = moved ? o->cy : o->from_y;
         if (o->move_ago <= 0) x = o->cx, y = o->cy;
+        if (t < o->shake) { /* tire the eye out */
+            x = o->width * (0.5 + SHAKE_REACH * sin(6.283185307179586 * SHAKE_HZ * t));
+            y = o->height * 0.5;
+        }
         eye_tick(e, t, x - l->off_x, y - l->off_y, 1);
     }
 }

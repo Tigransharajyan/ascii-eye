@@ -100,7 +100,7 @@ void eye_lids_at(const Eye *e, double x, double open, double *yu, double *yl)
     double fu = shape_up(e, s), fl = shape_low(e, s);
     double look = e->R * sin(e->pitch); /* the upper lid follows the gaze */
     double up = -e->Bu * fu + 0.30 * look * fu + t;
-    double low = e->Bl * fl + 0.10 * look * fl + t;
+    double low = e->Bl * fl + 0.10 * look * fl + t - TWITCH_LIFT * e->Bl * e->twitch * fl;
     double shut = 0.45 * e->Bl * fl + t;
     *yu = shut + (up - shut) * open;
     *yl = shut + (low - shut) * sqrt(open);
@@ -153,8 +153,9 @@ static void compute_lids(const Eye *e)
 static Frame frame_setup(const Eye *e)
 {
     Frame f;
-    double cp = cos(e->pitch);
-    f.g = (V3){sin(e->yaw) * cp, sin(e->pitch), cos(e->yaw) * cp};
+    double yaw = e->yaw + e->tremor_yaw, pitch = e->pitch + e->tremor_pitch;
+    double cp = cos(pitch);
+    f.g = (V3){sin(yaw) * cp, sin(pitch), cos(yaw) * cp};
     f.e1 = norm3((V3){f.g.z, 0, -f.g.x});
     f.e2 = cross(f.g, f.e1);
     f.light = norm3((V3){-0.22, -0.38, 0.90});
@@ -169,8 +170,9 @@ static Frame frame_setup(const Eye *e)
      * with the gaze, but only about half as far as the iris does. */
     V3 h1 = norm3((V3){-0.30, -0.42, 1}), h2 = norm3((V3){0.26, 0.30, 1});
     double ride = CORNEA_RIDE * e->R, rc = CORNEA_RADIUS * e->R;
-    f.glint[0] = (V3){ride * f.g.x + rc * h1.x, ride * f.g.y + rc * h1.y, 0.042 * e->R};
-    f.glint[1] = (V3){ride * f.g.x + rc * h2.x, ride * f.g.y + rc * h2.y, 0.020 * e->R};
+    double wet = 1 + 0.35 * e->strain; /* a tired eye waters: bigger reflections */
+    f.glint[0] = (V3){ride * f.g.x + rc * h1.x, ride * f.g.y + rc * h1.y, 0.042 * e->R * wet};
+    f.glint[1] = (V3){ride * f.g.x + rc * h2.x, ride * f.g.y + rc * h2.y, 0.020 * e->R * wet};
     return f;
 }
 
@@ -184,6 +186,11 @@ static void shade_sclera(const Eye *e, const Frame *f, V3 n, Sample *s)
     s->kind = K_SCLERA;
     s->L = (0.05 + 0.42 * diff * diff) * (1 - 0.30 * vein);
     s->c = rgb_mix(e->theme->sclera, e->theme->vein, 0.75 * vein);
+    if (e->strain <= 0) return;
+    double t = acos(fmin(dot(n, f->g), 1)); /* bloodshot: reddest in the corners */
+    double red = e->strain * (0.55 + 0.40 * smoothstep(0.55, 1.25, t));
+    s->c = rgb_mix(s->c, rgb_mix(e->theme->blood, e->theme->sclera, 0.30), red);
+    s->L *= 1 + 0.30 * red; /* inflamed: the sclera shows more */
 }
 
 /* atan2 within ~1e-5 rad: the iris texture has 1024 steps per turn anyway. */
@@ -337,6 +344,16 @@ static int plain_sclera(const Eye *e, const Frame *f, int r, int c, Sample *s)
     return 1;
 }
 
+/* How flushed the sclera behind a cell is, 0..1: a strained eye reddens from the corners. */
+static double flush(const Eye *e, const Frame *f, int r, int c)
+{
+    double u = ((c + 0.5) * e->cell_w - e->ex) / e->R, v = ((r + 0.5) * e->cell_h - e->ey) / e->R;
+    double r2 = u * u + v * v;
+    if (r2 >= 1) return e->strain;
+    double cg = u * f->g.x + v * f->g.y + sqrt(1 - r2) * f->g.z;
+    return e->strain * (0.30 + 0.70 * smoothstep(0.55, 1.25, acos(fmin(cg, 1))));
+}
+
 /* 1 under the iris, fading out across the limbus; follows the iris as it foreshortens. */
 static double iris_glow(const Eye *e, const Frame *f, int r, int c)
 {
@@ -382,6 +399,8 @@ static void shade_cell(const Eye *e, const Frame *f, int r, int c, EyeCell *cell
     cell->ch = cell_char(e, f, counts, L, sum_fib / N, r, c);
     if (inside * 2 < N) return; /* mostly behind a lid: keep the backdrop's background */
     cell->bg = e->theme->bg_eye;
+    if (e->strain > 0 && counts[K_SCLERA] == inside)
+        cell->bg = rgb_pack(rgb_mix(rgb_unpack(cell->bg), e->theme->blood, 0.20 * flush(e, f, r, c)), 1);
     double glow = GLOW * iris_glow(e, f, r, c) * (1 - (double)counts[K_PUPIL] / N);
     if (glow > 0.004) /* a soft halo of iris color, none inside the pupil */
         cell->bg = rgb_pack(rgb_mix(rgb_unpack(cell->bg),
@@ -459,10 +478,12 @@ static void draw_curve(const Eye *e, EyeCell *grid, double (*fn)(const Eye *, do
 static void draw_line_art(const Eye *e, EyeCell *grid)
 {
     const Theme *th = e->theme;
-    draw_curve(e, grid, under_eye, 0.55, OPEN_NONE, th->crease, 0.45);
-    draw_curve(e, grid, lower_lid, 1.0, OPEN_ABOVE, th->lid, 0.75);
+    double s = e->strain; /* sore red rims, puffy bags under a tired eye */
+    draw_curve(e, grid, under_eye, 0.55 + 0.15 * s, OPEN_NONE,
+               rgb_mix(th->crease, th->blood, 0.35 * s), 0.45 + 0.15 * s);
+    draw_curve(e, grid, lower_lid, 1.0, OPEN_ABOVE, rgb_mix(th->lid, th->blood, 0.60 * s), 0.75);
     draw_curve(e, grid, crease, 0.62, OPEN_NONE, th->crease, 0.75);
-    draw_curve(e, grid, upper_lid, 1.0, OPEN_BELOW, th->lid, 1.15);
+    draw_curve(e, grid, upper_lid, 1.0, OPEN_BELOW, rgb_mix(th->lid, th->blood, 0.35 * s), 1.15);
 }
 
 /* ---- backdrop ----------------------------------------------------------- */
@@ -509,10 +530,12 @@ void eye_build_backdrop(Eye *e)
 
 void eye_draw(Eye *e, EyeCell *grid)
 {
-    e->drawn[0] = e->yaw;
-    e->drawn[1] = e->pitch;
+    e->drawn[0] = e->yaw + e->tremor_yaw;
+    e->drawn[1] = e->pitch + e->tremor_pitch;
     e->drawn[2] = e->open;
     e->drawn[3] = e->pupil;
+    e->drawn[4] = e->strain;
+    e->drawn[5] = e->twitch;
     memcpy(grid, e->backdrop, (size_t)e->cols * e->rows * sizeof *grid);
     compute_lids(e);
     Frame f = frame_setup(e);
@@ -526,5 +549,7 @@ void eye_draw(Eye *e, EyeCell *grid)
     if (c1 > e->cols) c1 = e->cols;
     for (int r = r0; r < r1; r++)
         for (int c = c0; c < c1; c++) shade_cell(e, &f, r, c, &grid[r * e->cols + c]);
+    eye_draw_vessels(e, (double[3]){f.e1.x, f.e1.y, f.e1.z}, (double[3]){f.e2.x, f.e2.y, f.e2.z},
+                     (double[3]){f.g.x, f.g.y, f.g.z}, grid);
     draw_line_art(e, grid);
 }

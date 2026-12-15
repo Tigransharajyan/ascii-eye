@@ -10,15 +10,33 @@
 #define IRIS_ANGLE 0.40 /* angular radius of the iris on the eyeball, rad */
 #define SHAPE_N 2048    /* resolution of the tabulated lid profiles */
 #define TWIST_N 256     /* resolution of the tabulated fiber twist */
+#define TWITCH_LIFT 0.16 /* how far a twitch pulls the lower lid up, of its height */
+#define EYE_DRAWN_N 6
 
 typedef struct {
     float r, g, b;
 } Rgb;
 
+/* A point of a blood vessel on the unit eyeball, in the gaze frame (e1, e2, g). */
+typedef struct {
+    float a, b, c;
+    float level;   /* strain at which it turns red */
+    float weight;  /* 1: a trunk at the rim .. a thin capillary by the iris */
+    uint8_t first; /* starts a new vessel */
+} VesselPt;
+
+/* The vessels crossing one cell in a frame: their length, doubled-angle direction,
+ * length-weighted height in the cell, the heaviest of them, and the glow of vessels
+ * nearby. */
+typedef struct {
+    float len, c2, s2, y, weight, glow;
+} VesselAcc;
+
 typedef struct {
     const char *name;
     uint32_t bg, bg_eye;
     Rgb sclera, vein, iris_in, iris_out, limbal, lid, lash, crease, glint, haze;
+    Rgb blood; /* a strained eye: vessels, flushed sclera, sore lids */
 } Theme;
 
 struct Eye {
@@ -39,6 +57,10 @@ struct Eye {
     float collar[FIBER_N];       /* radius of the collarette ring, by angle */
     float twist[TWIST_N + 1];    /* angular shift of the fibers, by radius */
     float shape_up[SHAPE_N + 1], shape_low[SHAPE_N + 1];
+    VesselPt *vessel; /* blood vessels, see eye_vessels.c */
+    int n_vessel;
+    VesselAcc *vessel_acc; /* per cell, scratch for eye_draw; all zero between frames */
+    int *vessel_touched, n_touched; /* cells with vessels this frame */
 
     int started;
     double now;
@@ -51,9 +73,15 @@ struct Eye {
     double wander_yaw, wander_pitch, next_wander;
 
     int blink_on, blink_again;
-    double blink_start, next_blink, blink; /* blink: 0 open .. 1 shut */
+    double blink_start, blink_hold, next_blink, blink; /* blink: 0 open .. 1 shut */
     double squint, drowse, alert, pupil, open;
-    double drawn[4]; /* yaw, pitch, open, pupil as last drawn; NaN before the first frame */
+    double strain, load, last_strained; /* strain: 0 rested .. 1 bloodshot; load: recent effort */
+    double tremor_yaw, tremor_pitch; /* a sore eyeball shivers: added to the gaze when drawn */
+    double twitch;                   /* 0 .. 1: the lower lid pulled up by a twitch */
+    uint32_t noise_seed;             /* for the tremor and the twitches */
+    /* yaw, pitch (with the tremor), open, pupil, strain, twitch as last drawn;
+     * NaN before the first frame */
+    double drawn[EYE_DRAWN_N];
 };
 
 const Theme *theme_find(const char *name);
@@ -63,6 +91,10 @@ Rgb rgb_unpack(uint32_t c);
 
 void eye_build_backdrop(Eye *e);
 void eye_build_shapes(Eye *e);
+int eye_build_vessels(Eye *e); /* -1 on OOM */
+/* Draws the reddened vessels over the sclera, for the gaze basis e1, e2, g. */
+void eye_draw_vessels(Eye *e, const double e1[3], const double e2[3], const double g[3],
+                      EyeCell *grid);
 uint32_t eye_hash(uint32_t a, uint32_t b, uint32_t seed);
 
 /* Lid edges (y offsets from the eye center) at horizontal offset x, for openness `open`. */

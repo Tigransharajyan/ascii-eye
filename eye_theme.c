@@ -12,6 +12,7 @@ static const Theme THEMES[] = {
         .limbal = {0.05f, 0.22f, 0.28f}, .lid = {0.92f, 0.78f, 0.66f},
         .lash = {0.95f, 0.90f, 0.84f}, .crease = {0.58f, 0.48f, 0.42f},
         .glint = {1.00f, 1.00f, 1.00f}, .haze = {0.20f, 0.27f, 0.36f},
+        .blood = {0.95f, 0.16f, 0.14f},
     },
     {
         .name = "matrix",
@@ -21,6 +22,7 @@ static const Theme THEMES[] = {
         .limbal = {0.02f, 0.25f, 0.08f}, .lid = {0.40f, 0.95f, 0.50f},
         .lash = {0.65f, 1.00f, 0.72f}, .crease = {0.15f, 0.45f, 0.22f},
         .glint = {0.92f, 1.00f, 0.92f}, .haze = {0.06f, 0.26f, 0.12f},
+        .blood = {0.95f, 0.20f, 0.16f},
     },
     {
         .name = "ice",
@@ -30,6 +32,7 @@ static const Theme THEMES[] = {
         .limbal = {0.04f, 0.08f, 0.28f}, .lid = {0.70f, 0.80f, 0.94f},
         .lash = {0.88f, 0.93f, 1.00f}, .crease = {0.34f, 0.42f, 0.56f},
         .glint = {1.00f, 1.00f, 1.00f}, .haze = {0.14f, 0.20f, 0.34f},
+        .blood = {0.92f, 0.18f, 0.32f},
     },
     {
         .name = "crimson",
@@ -39,6 +42,7 @@ static const Theme THEMES[] = {
         .limbal = {0.26f, 0.02f, 0.04f}, .lid = {0.90f, 0.62f, 0.56f},
         .lash = {0.97f, 0.84f, 0.80f}, .crease = {0.50f, 0.24f, 0.24f},
         .glint = {1.00f, 1.00f, 1.00f}, .haze = {0.32f, 0.10f, 0.12f},
+        .blood = {1.00f, 0.10f, 0.10f},
     },
 };
 

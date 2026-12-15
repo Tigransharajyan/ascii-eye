@@ -31,7 +31,8 @@ static void usage(FILE *out)
           "  --dump-time T       seconds simulated before the snapshot (default 3)\n"
           "  --dump-cursor X,Y   cursor position (default the center)\n"
           "  --dump-from X,Y     cursor position before the last --dump-ago seconds\n"
-          "  --dump-ago T        when the cursor jumped from --dump-from to --dump-cursor\n",
+          "  --dump-ago T        when the cursor jumped from --dump-from to --dump-cursor\n"
+          "  --dump-shake T      shake the cursor left and right for the first T seconds\n",
           out);
 }
 
@@ -104,6 +105,7 @@ static int parse_option(Options *o, int c, const char *arg)
     case 'C': d->has_cursor = 1; return parse_pair(arg, ',', -FAR, FAR, &d->cx, &d->cy);
     case 'F': return parse_pair(arg, ',', -FAR, FAR, &d->from_x, &d->from_y);
     case 'A': return parse_double(arg, 0, MAX_SECONDS, &d->move_ago);
+    case 'K': return parse_double(arg, 0, MAX_SECONDS, &d->shake);
     }
     return -1;
 }
@@ -123,7 +125,8 @@ static int parse_args(Options *o, int argc, char **argv)
         {"seed", required_argument, 0, 'r'},      {"dump", required_argument, 0, 'd'},
         {"dump-size", required_argument, 0, 'S'}, {"dump-time", required_argument, 0, 'T'},
         {"dump-cursor", required_argument, 0, 'C'}, {"dump-from", required_argument, 0, 'F'},
-        {"dump-ago", required_argument, 0, 'A'},  {"help", no_argument, 0, 'h'},
+        {"dump-ago", required_argument, 0, 'A'},  {"dump-shake", required_argument, 0, 'K'},
+        {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0},
     };
     int c;

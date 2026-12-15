@@ -10,7 +10,7 @@ PROTO    = protocol/wlr-layer-shell-unstable-v1.xml
 GEN_H    = build/wlr-layer-shell-unstable-v1-client-protocol.h
 GEN_C    = build/wlr-layer-shell-unstable-v1-protocol.c
 XDG_XML  = $(shell pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml
-SRC      = main.c app.c font.c paint.c dump.c hypr_ipc.c eye.c eye_draw.c eye_theme.c
+SRC      = main.c app.c font.c paint.c dump.c hypr_ipc.c eye.c eye_draw.c eye_theme.c eye_vessels.c
 OBJ      = $(SRC:%.c=build/%.o) build/wlr-layer-shell-unstable-v1-protocol.o build/xdg-shell-protocol.o
 
 ascii-eye: $(OBJ)
@@ -46,5 +46,13 @@ uninstall:
 clean:
 	rm -rf build ascii-eye
 
-.PHONY: install uninstall clean
+TEST_SRC = test/eye_test.c eye.c eye_draw.c eye_theme.c eye_vessels.c
+
+build/eye_test: $(TEST_SRC) eye.h eye_priv.h | build
+	$(CC) $(filter-out -MMD -MP,$(CFLAGS)) $(LDFLAGS) -o $@ $(TEST_SRC) -lm
+
+test: build/eye_test
+	./$<
+
+.PHONY: install uninstall clean test
 -include $(OBJ:.o=.d)
