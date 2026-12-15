@@ -12,6 +12,7 @@ WALLPAPER_TOOLS=(swaybg hyprpaper swww-daemon swww mpvpaper wpaperd waypaper)
 WALLPAPER_DAEMONS=(swaybg hyprpaper swww-daemon mpvpaper wpaperd)
 HYPR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
 LOG="${XDG_CACHE_HOME:-$HOME/.cache}/ascii-eye-install.log"
+SEP=$'\x1f' # separates a file name from grep -n output; file names may contain ':'
 SPINNER=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 
 THEME=""
@@ -25,6 +26,7 @@ STEP_TOTAL=6
 STAMP=""
 BUILD_DIR=""
 KEEPALIVE_PID=""
+RUN_PID=""
 AUTOSTART_FILE=""
 STOP_WALLPAPERS=0
 declare -A BACKUPS=()
@@ -72,7 +74,8 @@ on_error() { die "Неожиданная ошибка (строка $1). Под�
 
 # A row of the summary; ${#} counts characters, printf %-Ns would count bytes.
 row() {
-    local pad=$((14 - ${#1}))
+    local LC_ALL=C.UTF-8 pad
+    pad=$((14 - ${#1}))
     ((pad > 0)) || pad=1
     printf '  %s%s%*s%s%s\n' "$GRAY" "$1" "$pad" "" "$RST" "$2"
 }
@@ -106,13 +109,15 @@ run() {
     shift
     printf '\n==> %s\n$ %s\n' "$msg" "$*" >>"$LOG"
     if ((TTY_OUT)); then
-        (trap - ERR; "$@") </dev/null >>"$LOG" 2>&1 &
+        (trap - ERR INT QUIT; exec "$@") </dev/null >>"$LOG" 2>&1 &
         pid=$!
+        RUN_PID=$pid
         while kill -0 "$pid" 2>/dev/null; do
             printf '\r  %s%s%s %s' "$ACCENT" "${SPINNER[i++ % ${#SPINNER[@]}]}" "$RST" "$msg"
             sleep 0.1
         done
         printf '\r\e[K'
+        RUN_PID=""
         if wait "$pid"; then
             ok "$msg"
             return 0
@@ -277,21 +282,27 @@ lua_ok() { ! command -v luac >/dev/null || luac -p "$1" 2>>"$LOG"; }
 
 # Exit code: 10 replaced an ascii-eye line, 11 inserted into hyprland.start, 12 appended a block.
 read -r -d '' LUA_AUTOSTART_AWK <<'AWK' || true
-function is_eye(l) { return l ~ /^[ \t]*hl\.exec_cmd\(/ && index(l, "ascii-eye") > 0 }
+function is_eye(l) { return l ~ /^[ \t]*hl\.exec_cmd\([ \t]*["\047][^"\047 \t]*ascii-eye[ \t"\047]/ }
 function is_start(l) {
     return l ~ /^[ \t]*hl\.on\([ \t]*["\047]hyprland\.start["\047][ \t]*,[ \t]*function[ \t]*\([ \t]*\)[ \t]*$/
 }
-{ line[NR] = $0; if (is_eye($0)) found = 1 }
+{
+    line[NR] = $0
+    cmt[NR] = inblk
+    if (!inblk && $0 ~ /^[ \t]*--\[=*\[/ && $0 !~ /\]=*\]/) inblk = 1
+    else if (inblk && $0 ~ /\]=*\]/) inblk = 0
+    if (!cmt[NR] && is_eye($0)) found = 1
+}
 END {
     for (i = 1; i <= NR; i++) {
         l = line[i]
-        if (found && is_eye(l)) {
+        if (found && !cmt[i] && is_eye(l)) {
             match(l, /^[ \t]*/)
             print substr(l, 1, RLENGTH) "hl.exec_cmd(\"" cmd "\")"
             continue
         }
         print l
-        if (!found && !inserted && is_start(l)) {
+        if (!found && !inserted && !cmt[i] && is_start(l)) {
             print "    hl.exec_cmd(\"" cmd "\")"
             inserted = 1
         }
@@ -310,7 +321,7 @@ AWK
 # Exit code: 10 if a line was replaced, 0 if the file has none.
 read -r -d '' CONF_AUTOSTART_AWK <<'AWK' || true
 {
-    if ($0 ~ /^[ \t]*exec(-once)?[ \t]*=/ && index($0, "ascii-eye") > 0) {
+    if ($0 ~ /^[ \t]*exec(-once)?[ \t]*=[ \t]*([^ \t#]*\/)?ascii-eye([ \t]|$)/) {
         match($0, /^[ \t]*/)
         print substr($0, 1, RLENGTH) "exec-once = " cmd
         hit = 1
@@ -357,7 +368,7 @@ autostart_lua() {
     ok "$msg: $(pretty "$file")"
 }
 
-conf_files() { find "$HYPR_DIR" -type f -name '*.conf' 2>/dev/null | sort; }
+conf_files() { find -L "$HYPR_DIR" -type f -name '*.conf' 2>/dev/null | sort || true; }
 
 autostart_conf() {
     local cmd=$1 file tmp rc found=0
@@ -379,7 +390,7 @@ autostart_conf() {
             replace_file "$file" "$tmp"
             ok "Обновил строку ascii-eye: $(pretty "$file")"
         fi
-    done < <(grep -rlE --include='*.conf' '^[[:space:]]*exec(-once)?[[:space:]]*=.*ascii-eye' "$HYPR_DIR" 2>/dev/null || true)
+    done < <(grep -RlE --include='*.conf' '^[[:space:]]*exec(-once)?[[:space:]]*=[[:space:]]*([^[:space:]#]*/)?ascii-eye([[:space:]]|$)' "$HYPR_DIR" 2>/dev/null || true)
     ((found)) && return 0
     file=$HYPR_DIR/hyprland.conf
     backup "$file"
@@ -405,8 +416,8 @@ handle_wallpapers() {
     local hits=() mixed=()
     for file in "$@"; do
         [[ -f $file ]] || continue
-        while IFS= read -r hit; do hits+=("$file:$hit"); done < <(grep -nE "$start_re" "$file" || true)
-        while IFS= read -r hit; do mixed+=("$file:$hit"); done < <(grep -nE "$any_re" "$file" | grep -vE "^[0-9]+:${start_re#^}" || true)
+        while IFS= read -r hit; do hits+=("$file$SEP$hit"); done < <(grep -nE "$start_re" "$file" || true)
+        while IFS= read -r hit; do mixed+=("$file$SEP$hit"); done < <(grep -nE "$any_re" "$file" | grep -vE "^[0-9]+:${start_re#^}" || true)
     done
 
     if ((${#mixed[@]})); then
@@ -428,11 +439,12 @@ handle_wallpapers() {
         info "Оставил как есть"
         return 0
     fi
+    local changed=0
     for file in "$@"; do
         local lines="" tmp
         for hit in "${hits[@]}"; do
-            [[ ${hit%%:*} == "$file" ]] || continue
-            num=${hit#"$file":}
+            [[ $hit == "$file$SEP"* ]] || continue
+            num=${hit#"$file$SEP"}
             num=${num%%:*}
             lines+="${lines:+,}$num"
         done
@@ -445,14 +457,16 @@ handle_wallpapers() {
             continue
         fi
         replace_file "$file" "$tmp"
+        changed=1
     done
+    ((changed)) || return 0
     STOP_WALLPAPERS=1
     ok "Закомментировал, старые обои больше не запустятся"
 }
 
-# "file:num:content" -> an indented, readable line.
+# "file<SEP>num:content" -> an indented, readable line.
 show_line() {
-    local file=${1%%:*} rest=${1#*:} num content
+    local file=${1%%"$SEP"*} rest=${1#*"$SEP"} num content
     num=${rest%%:*}
     content=${rest#*:}
     content=${content#"${content%%[![:space:]]*}"}
@@ -529,6 +543,10 @@ summary() {
 }
 
 cleanup() {
+    if [[ -n $RUN_PID ]]; then
+        kill "$RUN_PID" 2>/dev/null || true
+        wait "$RUN_PID" 2>/dev/null || true
+    fi
     if [[ -n $KEEPALIVE_PID ]]; then kill "$KEEPALIVE_PID" 2>/dev/null || true; fi
     if [[ -n $BUILD_DIR && -d $BUILD_DIR ]]; then rm -rf -- "$BUILD_DIR"; fi
 }
@@ -539,6 +557,8 @@ install_main() {
     mkdir -p -- "$(dirname -- "$LOG")"
     printf 'ascii-eye %s, %s\n' "$SCRIPT_NAME" "$STAMP" >"$LOG"
     trap cleanup EXIT
+    trap 'printf "\n"; exit 130' INT
+    trap 'exit 143' TERM
     trap 'on_error $LINENO' ERR
     banner
     check_system
